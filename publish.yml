@@ -1,0 +1,104 @@
+name: Auto YouTube
+
+on:
+  schedule:
+    # Киевское время (публикация): Пн 18:00 short, Вт 18:00 long, Ср 18:00 short, Пт 18:00 short, Сб 14:00 long.
+    # Сборка стартует за ~2,5 ч до публикации; YouTube сам откроет видео ровно в слот.
+    # Два cron на каждый слот закрывают летнее (UTC+3) и зимнее (UTC+2) время; лишний запуск отсеивает guard.py.
+    - cron: "30 12 * * 1,2,3,5"
+    - cron: "30 13 * * 1,2,3,5"
+    - cron: "30 8 * * 6"
+    - cron: "30 9 * * 6"
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "Тип видео"
+        type: choice
+        options: [short, long]
+        default: short
+      genre:
+        description: "Жанр (auto — случайный)"
+        type: choice
+        options: [auto, funny, horror, whatif]
+        default: auto
+      publish_now:
+        description: "Опубликовать сразу (иначе — в ближайший слот расписания)"
+        type: boolean
+        default: true
+      upload:
+        description: "Загружать на YouTube (выключи, чтобы только проверить рендер)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-youtube
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Решаем, что выпускать (киевское время)
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_KIND: ${{ github.event.inputs.kind }}
+          INPUT_GENRE: ${{ github.event.inputs.genre }}
+          INPUT_PUBLISH_NOW: ${{ github.event.inputs.publish_now }}
+        run: python -m pipeline.guard
+
+      - name: Установка ffmpeg и зависимостей
+        if: steps.guard.outputs.run == 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install -r requirements.txt
+
+      - name: Генерация, рендер и загрузка
+        if: steps.guard.outputs.run == 'true'
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          PUBLISH_AT: ${{ steps.guard.outputs.publish_at }}
+          GENRE: ${{ steps.guard.outputs.genre }}
+          TTS_VOICE: ${{ vars.TTS_VOICE }}
+          OPENROUTER_MODELS: ${{ vars.OPENROUTER_MODELS }}
+          YT_PRIVACY: ${{ vars.YT_PRIVACY }}
+          UPLOAD: ${{ github.event.inputs.upload }}
+        run: |
+          FLAGS=""
+          if [ "$UPLOAD" = "false" ]; then FLAGS="--no-upload"; fi
+          python -m pipeline.main --kind "${{ steps.guard.outputs.kind }}" $FLAGS
+
+      - name: Сохраняем историю тем
+        if: steps.guard.outputs.run == 'true' && github.event.inputs.upload != 'false'
+        run: |
+          git config user.name "auto-bot"
+          git config user.email "auto-bot@users.noreply.github.com"
+          git add data/history.json || true
+          git diff --cached --quiet || (git commit -m "history: новый выпуск" && git pull --rebase && git push)
+
+      - name: Видео и сценарий как артефакт (на случай проверки)
+        if: always() && steps.guard.outputs.run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: episode
+          path: |
+            out/video.mp4
+            out/script.json
+            out/thumb.jpg
+          retention-days: 3
+          if-no-files-found: ignore
